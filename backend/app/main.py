@@ -47,6 +47,11 @@ def _tick() -> None:
     if hasattr(p, "tick"):
         p.tick()
     quotes = {}
+    if not getattr(p, "simulated", False):
+        # Real feeds: only broadcast what the WebSocket stream already delivered - never poll REST every
+        # second (that would exhaust the broker's API rate limit).
+        events.publish(None, "quotes", {q.symbol: q.to_dict() for q in p.cached_quotes()})
+        return
     for s in p.symbols()[:40]:
         try:
             quotes[s] = p.get_quote(s).to_dict()
@@ -100,13 +105,11 @@ async def lifespan(app: FastAPI):
     ]
     if settings.scanner_enabled:
         tasks.append(asyncio.create_task(_loop("scanner", settings.scanner_interval_s, _with_db(_scan), initial_delay=5)))
-    from .marketdata.real import AlpacaData, CompositeProvider, get_provider
+    from .marketdata.real import get_provider, refresh_provider
 
+    if settings.env != "test":  # tests install their own provider
+        _with_db(refresh_provider)()
     prov = get_provider()
-    if isinstance(prov, CompositeProvider):
-        for p in prov.providers:
-            if isinstance(p, AlpacaData):
-                tasks.append(asyncio.create_task(p.stream(p.symbols())))
     log.info("GOAT Trade AI started - data provider: %s", prov.name)
     yield
     for t in tasks:

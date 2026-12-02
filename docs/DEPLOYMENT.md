@@ -22,33 +22,54 @@ Services: `db` (PostgreSQL 16), `redis` (rate limiting), `backend` (FastAPI and 
 
 The schema is created on startup. `db/schema.sql` has the equivalent DDL for review or for managed databases. For later schema changes, add Alembic migrations (`alembic init`, then point `target_metadata` at `app.db.Base.metadata`).
 
-## 2. Going from simulated to real data
+## 2. Connect Alpaca for real prices and paper orders
 
-Set the following in `.env`, then restart the backend:
+You can do this entirely in the app. No server configuration is needed.
+
+1. Create a free account at alpaca.markets and open its **Paper Trading** dashboard.
+2. Generate API keys there. The key ID starts with `PK`. Keys for live trading are separate, and withdrawals are never used by this app.
+3. In GOAT Trade AI, go to **Settings → Broker connections**. Choose `alpaca` and `paper`, then paste the key ID and secret and click **Connect**. The keys are checked against your Alpaca account, encrypted, and never shown again.
+4. Click **test** next to the connection. It shows your Alpaca paper balance and live SPY and BTC/USD quotes. This is read-only and places no order.
+5. Under **Market data & paper execution**, set:
+   - **Data source → Alpaca (real prices).** The scanner, charts, heatmap and backtests switch to real US stock, ETF and crypto prices. Forex and gold need OANDA, so they show as unavailable rather than simulated.
+   - **Paper orders go to → Alpaca paper account.** Approved trades are sent to your Alpaca paper account.
+
+How orders are placed at Alpaca:
+
+| Asset | What is sent | Who executes the stop and targets |
+|---|---|---|
+| US stocks and ETFs | One **bracket order** per take-profit slice (entry + take-profit + stop). Quantities are whole shares, because Alpaca brackets need them. | Alpaca, on its side. The app syncs fills every 15 seconds and books P&L. |
+| Crypto | A plain GTC entry order. Alpaca has no crypto brackets. | This app watches the approved stop and targets on real prices and sends the closing order. It uses one fixed order ID per exit, so it can never send a duplicate. |
+
+Rate limits: Alpaca allows about 200 requests a minute. Live prices come from Alpaca's WebSocket streams, price history is cached until the next candle closes, and the per-second dashboard ticker never calls Alpaca's REST API.
+
+### Server-managed data keys (optional)
+
+If you'd rather keep data keys out of the database, set them in `.env`. These env keys take priority over the in-app setting:
 
 ```
 MARKET_DATA_PROVIDER=real
 ALPACA_DATA_KEY_ID=...        # stocks / ETFs / crypto quotes, bars, WebSocket stream, news
 ALPACA_DATA_SECRET=...
+ALPACA_DATA_FEED=iex          # or sip if your Alpaca subscription includes it
 OANDA_DATA_TOKEN=...          # forex / gold
 OANDA_ACCOUNT_ID=...
 FINNHUB_API_KEY=...           # optional: economic calendar + news
 ```
 
-Symbols no configured provider covers become unavailable and are skipped. They are never filled with made-up data. Alpaca's free `iex` feed covers only part of the market; use `ALPACA_DATA_FEED=sip` if your subscription includes it.
+Symbols no configured provider covers become unavailable and are skipped. They are never filled with made-up data.
 
-## 3. Connecting a broker
+## 3. Going live (only after a long paper period)
 
-In **Settings → Broker connections**:
+1. Enable 2FA.
+2. Add **live** keys in Settings. A 2FA code is required.
+3. Activate live mode in Settings. You'll need a 2FA code and the confirmation phrase.
 
-1. Create **trade-only API keys with withdrawals disabled**.
-2. Add the keys as `paper` first. The platform verifies them by reading the account.
-3. Run paper trading for a meaningful period.
-4. Enable 2FA, add `live` keys (a TOTP code is required) and activate live mode in Settings. You'll need the confirmation phrase.
+Live mode requires a real data source. Orders to any real broker account are refused when prices are simulated.
 
 | Broker | Markets | Status |
 |---|---|---|
-| Alpaca | stocks, ETFs, crypto | Implemented: bracket orders per take-profit slice, client-order-id idempotency |
+| Alpaca | stocks, ETFs, crypto | Implemented: brackets for stocks, engine-managed exits for crypto, fill sync, client-order-id idempotency |
 | OANDA | forex, metals | Implemented: SL/TP on fill |
 | Coinbase, Kraken, Interactive Brokers | – | Adapter stubs that refuse to trade. Implement `brokers/live.py` following `AlpacaBroker` |
 

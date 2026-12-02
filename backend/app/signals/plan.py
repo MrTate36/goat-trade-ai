@@ -14,7 +14,7 @@ import pandas as pd
 
 from .. import indicators as ind
 from ..marketdata.base import TIMEFRAMES, Instrument, Quote
-from ..risk.engine import AccountSnapshot, RiskConfig, TradeTerms, estimate_costs, size_position
+from ..risk.engine import AccountSnapshot, RiskConfig, TradeTerms, estimate_costs, size_position, split_qty
 
 TP_R = (None, 3.0, 4.0)  # TP1 is set from min R:R; TP2/TP3 are fixed R multiples
 TP_ALLOCATION = [0.5, 0.3, 0.2]
@@ -63,9 +63,12 @@ def build_plan(*, symbol: str, inst: Instrument, timeframe: str, df: pd.DataFram
     tps = [_round_out(entry + d * m * r, inst.tick, d) for m in (rr1, max(TP_R[1], rr1 + 1), max(TP_R[2], rr1 + 2))]
 
     qty, sizing = size_position(entry, stop, acct, cfg, inst)
+    # Per-target quantities in the venue's lot size; the approved allocation is exactly what will be sent.
+    slices = split_qty(qty, TP_ALLOCATION, inst.lot_step)
+    allocation = [q / qty for q in slices] if qty else list(TP_ALLOCATION)
     terms = TradeTerms(symbol, inst.asset_class, side, qty, entry, stop, tps, "market")
     costs = estimate_costs(terms, inst, quote)
-    gross_profit = sum(q * abs(tp - entry) for q, tp in zip([qty * f for f in TP_ALLOCATION], tps))
+    gross_profit = sum(q * abs(tp - entry) for q, tp in zip(slices, tps))
     gross_loss = qty * r
 
     # Structure: nearest opposing swing level between entry and TP1 ("room to target").
@@ -120,11 +123,11 @@ def build_plan(*, symbol: str, inst: Instrument, timeframe: str, df: pd.DataFram
         "symbol": symbol, "name": inst.name, "asset_class": inst.asset_class, "timeframe": timeframe,
         "side": side, "direction": "bullish" if d > 0 else "bearish", "order_type": "market",
         "current_price": round(quote.last, 10), "bid": quote.bid, "ask": quote.ask,
-        "entry": entry, "stop_loss": stop, "take_profits": tps, "tp_allocation": TP_ALLOCATION,
+        "entry": entry, "stop_loss": stop, "take_profits": tps, "tp_allocation": allocation, "tp_quantities": slices,
         "quantity": qty, "sizing": sizing,
         "risk_reward": [round(abs(tp - entry) / r, 2) for tp in tps],
         "est_profit": round(gross_profit - costs["total_est"], 2),
-        "est_profit_by_tp": [round(qty * f * abs(tp - entry), 2) for f, tp in zip(TP_ALLOCATION, tps)],
+        "est_profit_by_tp": [round(q * abs(tp - entry), 2) for q, tp in zip(slices, tps)],
         "est_loss": round(gross_loss + costs["total_est"], 2),
         "costs": costs,
         "strategies": [c["name"] for c in contributors],

@@ -77,6 +77,7 @@ export function SettingsPanel({ me, onChanged, symbols }: { me: any; onChanged: 
   const [bk, setBk] = useState({ broker: "alpaca", environment: "paper", key_id: "", secret: "", totp_code: "" });
   const [ch, setCh] = useState<{ channel: string; config: Record<string, string> }>({ channel: "telegram", config: {} });
   const [live, setLive] = useState({ totp_code: "", confirmation_phrase: "" });
+  const [testResult, setTestResult] = useState<any>(null);
   const s = settings.data;
   const run = async (fn: () => Promise<any>, ok: string) => {
     setMsg(null);
@@ -101,6 +102,34 @@ export function SettingsPanel({ me, onChanged, symbols }: { me: any; onChanged: 
           </div>
         ) : (
           <button className="btn btn-ghost" onClick={() => run(() => post("/api/mode", { mode: "paper" }), "Switched to paper trading")}>Switch back to paper</button>
+        )}
+      </section>
+
+      <section className="space-y-2">
+        <div className="panel-title">Market data & paper execution</div>
+        <div className="text-sm">Active price feed:{" "}
+          <span className={`chip ${s.active_feed_simulated ? "border-warn text-warn" : "border-bull text-bull"}`}>{s.active_feed_simulated ? "SIMULATED" : s.active_feed}</span></div>
+        {!s.alpaca_connected ? (
+          <p className="text-xs text-dim">Connect your Alpaca keys below (paper keys are free at alpaca.markets) to switch from simulated prices to real US stock, ETF and crypto prices.</p>
+        ) : (
+          <div className="space-y-2">
+            <div className="flex flex-wrap gap-2 items-center text-sm">
+              <span className="text-dim w-28">Data source</span>
+              {(["simulated", "alpaca"] as const).map((v) => (
+                <button key={v} className={`chip !py-1 ${s.data_source === v ? "border-bull text-bull" : "text-dim"}`}
+                  onClick={() => run(() => put("/api/settings", { data_source: v }), v === "alpaca" ? "Now using real Alpaca prices" : "Back to simulated prices")}>
+                  {v === "alpaca" ? "Alpaca (real prices)" : "Simulated"}</button>))}
+            </div>
+            <div className="flex flex-wrap gap-2 items-center text-sm">
+              <span className="text-dim w-28">Paper orders go to</span>
+              {(["internal", "alpaca"] as const).map((v) => (
+                <button key={v} disabled={v === "alpaca" && !s.alpaca_paper_connected}
+                  className={`chip !py-1 ${s.paper_broker === v ? "border-bull text-bull" : "text-dim"}`}
+                  onClick={() => run(() => put("/api/settings", { paper_broker: v }), v === "alpaca" ? "Paper orders now go to your Alpaca paper account" : "Paper orders use the built-in simulator")}>
+                  {v === "alpaca" ? "Alpaca paper account" : "Built-in simulator"}</button>))}
+            </div>
+            <p className="text-[11px] text-dim">Alpaca stock orders are placed as broker-side brackets (whole shares). Alpaca has no crypto brackets, so for crypto this app watches your approved stop/targets and sends the closing order. Changing these cancels pending proposals.</p>
+          </div>
         )}
       </section>
 
@@ -145,8 +174,18 @@ export function SettingsPanel({ me, onChanged, symbols }: { me: any; onChanged: 
         {(brokers.data?.connected || []).map((c: any) => (
           <div key={c.id} className="flex justify-between text-sm border border-line rounded-lg px-3 py-2">
             <span>{c.broker} · {c.environment} · key {c.key_hint}</span>
-            <button className="text-bear text-xs" onClick={() => run(() => del(`/api/brokers/${c.id}`), "Removed")}>remove</button>
+            <span className="flex gap-3">
+              <button className="text-bull text-xs" onClick={() => run(async () => setTestResult(await post(`/api/brokers/${c.id}/test`)), "Connection works")}>test</button>
+              <button className="text-bear text-xs" onClick={() => run(() => del(`/api/brokers/${c.id}`), "Removed")}>remove</button>
+            </span>
           </div>))}
+        {testResult && (
+          <div className="text-xs num border border-bull/40 rounded-lg p-2 space-y-0.5">
+            <div>{testResult.broker} {testResult.environment}: equity {testResult.account.equity.toLocaleString()} · cash {testResult.account.cash.toLocaleString()}</div>
+            {Object.entries(testResult.quotes || {}).map(([k, q]: any) => <div key={k}>{k}: {q.error ? <span className="text-bear">{q.error}</span> : `${q.bid} / ${q.ask} (${q.source})`}</div>)}
+            <div className="text-dim">Read-only check — no order was placed.</div>
+          </div>
+        )}
         <div className="grid grid-cols-2 gap-2">
           <select className="input" value={bk.broker} onChange={(e) => setBk({ ...bk, broker: e.target.value })}>
             {Object.entries(brokers.data?.available || {}).map(([k, v]: any) => <option key={k} value={k}>{k}{v.implemented ? "" : " (coming soon)"} — {v.markets.join("/")}</option>)}

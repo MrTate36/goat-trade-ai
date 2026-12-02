@@ -34,13 +34,39 @@ def _wrap(fn):
 
 
 class AlpacaBroker:
+    """Alpaca Trading API v2 (paper + live).
+
+    Venue rules this adapter enforces:
+    * US stocks/ETFs: bracket orders (entry + take-profit + stop) require WHOLE shares,
+      so sizing for this venue uses a 1-share lot step.
+    * Crypto: bracket orders are not available, so the entry is a plain GTC order and
+      the engine watches the approved stop/targets and sends closing orders itself.
+    """
+
     name = "alpaca"
     supported_markets = {"stock", "etf", "crypto"}
     supports_brackets = True
 
-    def __init__(self, key_id: str, secret: str, paper: bool = True) -> None:
+    def __init__(self, key_id: str, secret: str, paper: bool = True, transport: httpx.BaseTransport | None = None) -> None:
+        self.paper = paper
         self.base = "https://paper-api.alpaca.markets" if paper else "https://api.alpaca.markets"
-        self.c = httpx.Client(timeout=10.0, headers={"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret})
+        self.c = httpx.Client(timeout=10.0, transport=transport,
+                              headers={"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret})
+
+    # ---- venue capabilities
+    def brackets_for(self, asset_class: str) -> bool:
+        return asset_class in ("stock", "etf")
+
+    def lot_step(self, asset_class: str, default: float) -> float:
+        return 1.0 if asset_class in ("stock", "etf") else default
+
+    @staticmethod
+    def _px(v: float) -> str:
+        return f"{v:.2f}" if v >= 1 else f"{v:.4f}"
+
+    @staticmethod
+    def _qty(v: float) -> str:
+        return f"{v:.9f}".rstrip("0").rstrip(".")
 
     @_wrap
     def account(self) -> BrokerAccount:
@@ -56,20 +82,21 @@ class AlpacaBroker:
 
     @_wrap
     def submit(self, req: OrderRequest) -> OrderStatus:
-        body: dict = {"symbol": req.symbol.replace("/", "") if "/" not in req.symbol else req.symbol,
-                      "qty": str(req.quantity), "side": req.side, "type": req.order_type,
-                      "time_in_force": req.time_in_force, "client_order_id": req.client_order_id}
+        crypto = "/" in req.symbol
+        body: dict = {"symbol": req.symbol, "qty": self._qty(req.quantity), "side": req.side, "type": req.order_type,
+                      "time_in_force": "gtc" if crypto else req.time_in_force, "client_order_id": req.client_order_id}
         if req.limit_price:
-            body["limit_price"] = f"{req.limit_price:.2f}"
+            body["limit_price"] = self._px(req.limit_price)
         if req.stop_price:
-            body["stop_price"] = f"{req.stop_price:.2f}"
-        if req.stop_loss and req.take_profit:
-            body["order_class"] = "bracket"
-            body["stop_loss"] = {"stop_price": f"{req.stop_loss:.2f}"}
-            body["take_profit"] = {"limit_price": f"{req.take_profit:.2f}"}
-        elif req.stop_loss:
-            body["order_class"] = "oto"
-            body["stop_loss"] = {"stop_price": f"{req.stop_loss:.2f}"}
+            body["stop_price"] = self._px(req.stop_price)
+        if not crypto:
+            if req.stop_loss and req.take_profit:
+                body["order_class"] = "bracket"
+                body["stop_loss"] = {"stop_price": self._px(req.stop_loss)}
+                body["take_profit"] = {"limit_price": self._px(req.take_profit)}
+            elif req.stop_loss:
+                body["order_class"] = "oto"
+                body["stop_loss"] = {"stop_price": self._px(req.stop_loss)}
         r = self.c.post(f"{self.base}/v2/orders", json=body)
         if r.status_code == 422 and "client_order_id" in r.text:
             # Duplicate client id -> the order already exists; return its state instead of resubmitting.
@@ -88,17 +115,39 @@ class AlpacaBroker:
         return self._status(r.json())
 
     @_wrap
+    def get_order_nested(self, client_order_id: str) -> dict | None:
+        """Raw order incl. bracket `legs` (take-profit limit + stop) for position syncing."""
+        st = self.get_order(client_order_id)
+        if st is None or not st.broker_order_id:
+            return None
+        r = self.c.get(f"{self.base}/v2/orders/{st.broker_order_id}", params={"nested": "true"})
+        r.raise_for_status()
+        return r.json()
+
+    @_wrap
     def cancel(self, client_order_id: str) -> None:
         o = self.get_order(client_order_id)
         if o and o.broker_order_id:
             self.c.delete(f"{self.base}/v2/orders/{o.broker_order_id}").raise_for_status()
 
     @_wrap
+    def cancel_by_id(self, broker_order_id: str) -> None:
+        r = self.c.delete(f"{self.base}/v2/orders/{broker_order_id}")
+        if r.status_code not in (204, 404, 422):  # 422 = already filled/canceled
+            r.raise_for_status()
+
+    @_wrap
     def positions(self) -> list[dict]:
         r = self.c.get(f"{self.base}/v2/positions")
         r.raise_for_status()
-        return [{"symbol": p["symbol"], "qty": float(p["qty"]), "avg_entry": float(p["avg_entry_price"]),
-                 "mark": float(p["current_price"]), "side": p["side"]} for p in r.json()]
+        out = []
+        for p in r.json():
+            sym = p["symbol"]
+            if p.get("asset_class") == "crypto" and "/" not in sym and sym.endswith("USD"):
+                sym = sym[:-3] + "/USD"
+            out.append({"symbol": sym, "qty": abs(float(p["qty"])), "avg_entry": float(p["avg_entry_price"]),
+                        "mark": float(p["current_price"]), "side": p["side"]})
+        return out
 
 
 class OandaBroker:
@@ -167,6 +216,16 @@ class OandaBroker:
         return out
 
 
+def brackets_for(broker, asset_class: str) -> bool:
+    fn = getattr(broker, "brackets_for", None)
+    return fn(asset_class) if fn else bool(getattr(broker, "supports_brackets", False))
+
+
+def lot_step_for(broker, asset_class: str, default: float) -> float:
+    fn = getattr(broker, "lot_step", None)
+    return fn(asset_class, default) if fn else default
+
+
 class NotImplementedBroker:
     """Placeholder that refuses to trade - never silently pretends to execute."""
 
@@ -191,10 +250,14 @@ BROKERS = {
 }
 
 
+# Test hook: an httpx transport that stands in for Alpaca's servers.
+ALPACA_TRANSPORT: httpx.BaseTransport | None = None
+
+
 def build_live_broker(broker: str, key_id: str, secret: str, environment: str):
     paper = environment != "live"
     if broker == "alpaca":
-        return AlpacaBroker(key_id, secret, paper=paper)
+        return AlpacaBroker(key_id, secret, paper=paper, transport=ALPACA_TRANSPORT)
     if broker == "oanda":
         return OandaBroker(key_id, secret, practice=paper)
     if broker in BROKERS:

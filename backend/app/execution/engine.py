@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from .. import audit
 from ..approvals.service import ApprovalError, consume_grant, supersede
 from ..brokers.base import BrokerError, BrokerUnavailable, OrderRequest, OrderStatus
+from ..brokers.live import brackets_for, lot_step_for
 from ..brokers.paper import get_paper_broker
 from ..config import settings
 from ..marketdata.base import CATALOG, DataUnavailable
@@ -30,9 +31,10 @@ from ..marketdata.real import get_provider
 from ..models import Order, PaperAccount, PnlEvent, Position, TradeProposal, User
 from ..news.service import blackout_reasons
 from ..notifications.dispatcher import notify
-from ..risk.engine import TradeTerms, evaluate, size_position
+from ..risk.engine import TradeTerms, evaluate, size_position, split_qty
 from ..services import events
-from ..services.account import broker_for, broker_markets, get_risk_config, get_settings, snapshot
+from ..services.account import (broker_for, broker_markets, get_risk_config, get_settings, is_internal, snapshot,
+                                venue_instrument)
 
 log = logging.getLogger(__name__)
 _exec_lock = threading.Lock()  # serialise executions per process (risk checks see consistent state)
@@ -93,9 +95,19 @@ def _execute(db: Session, user: User, p: TradeProposal) -> dict:
     if quote.age() > settings.max_quote_staleness_s:
         _fail(db, p, "blocked", f"Quote is stale ({quote.age():.0f}s old)")
         raise ExecutionBlocked("STALE_DATA", f"Market data is stale ({quote.age():.0f}s) - trading blocked")
-    if p.mode == "live" and quote.simulated:
-        _fail(db, p, "blocked", "Live orders cannot be placed from simulated market data")
-        raise ExecutionBlocked("SIMULATED_DATA", "Live trading requires a real market data feed")
+    try:
+        broker = broker_for(db, user.id, p.mode)
+    except BrokerError as e:
+        _fail(db, p, "blocked", str(e))
+        raise ExecutionBlocked("NO_BROKER", str(e)) from e
+    if quote.simulated and not is_internal(broker):
+        _fail(db, p, "blocked", "Orders to a real broker account cannot be based on simulated market data")
+        raise ExecutionBlocked("SIMULATED_DATA", "Switch the data source to real market data before trading with a broker account")
+    inst = venue_instrument(db, user.id, p.mode, inst)
+    step = lot_step_for(broker, p.asset_class, inst.lot_step)
+    if step >= 1 and abs(p.quantity - round(p.quantity)) > 1e-9:
+        _fail(db, p, "blocked", f"{broker.name} needs whole units for {p.asset_class} bracket orders")
+        raise ExecutionBlocked("BAD_QUANTITY", f"{broker.name} requires a whole-number quantity for this order")
 
     # ---- risk re-validation against current account state
     acct = snapshot(db, user.id, p.mode)
@@ -118,13 +130,15 @@ def _execute(db: Session, user: User, p: TradeProposal) -> dict:
         notify(db, user.id, "risk_violation", f"Order blocked: {p.symbol}", msg, link_path="/?tab=risk")
         raise ExecutionBlocked("RISK_BLOCKED", msg)
 
-    # ---- write-ahead the order, then submit
-    broker = broker_for(db, user.id, p.mode)
+    # ---- write-ahead the order (and any bracket child ids), then submit
     cid = f"goat-{p.id[:24]}-v{p.version}"
+    use_brackets = not is_internal(broker) and brackets_for(broker, p.asset_class)
+    slices = split_qty(p.quantity, list(p.tp_allocation), step) if use_brackets else []
     p.status = "executing"
     order = Order(user_id=user.id, proposal_id=p.id, client_order_id=cid, broker=broker.name, mode=p.mode, role="entry",
                   symbol=p.symbol, side=p.side, order_type=p.order_type, quantity=p.quantity,
-                  limit_price=p.entry_price if p.order_type == "limit" else None, status="new")
+                  limit_price=p.entry_price if p.order_type == "limit" else None, status="new",
+                  child_client_ids=[f"{cid}-{k}" for k, q in enumerate(slices, start=1) if q > 0])
     db.add(order)
     try:
         db.commit()
@@ -135,8 +149,8 @@ def _execute(db: Session, user: User, p: TradeProposal) -> dict:
                  payload={"client_order_id": cid, "proposal": p.id, "terms_hash": p.terms_hash})
 
     try:
-        if p.mode == "live" and broker.supports_brackets:
-            st = _submit_live_brackets(db, broker, p, order)
+        if use_brackets:
+            st = _submit_brackets(broker, p, order, slices)
         else:
             st = broker.submit(OrderRequest(cid, p.symbol, p.side, p.quantity, p.order_type,
                                             limit_price=order.limit_price))
@@ -158,20 +172,38 @@ def _execute(db: Session, user: User, p: TradeProposal) -> dict:
             "avg_fill_price": order.avg_fill_price}
 
 
-def _submit_live_brackets(db: Session, broker, p: TradeProposal, entry_order: Order) -> OrderStatus:
-    """Live brokers: one bracket per TP slice so every approved TP + the stop are real broker-side orders."""
-    qtys = [round(p.quantity * f, 8) for f in p.tp_allocation]
-    qtys[-1] = round(p.quantity - sum(qtys[:-1]), 8)
+def _aggregate(base_cid: str, total_qty: float, statuses: list[OrderStatus]) -> OrderStatus:
+    filled = sum(x.filled_qty for x in statuses)
+    px = (sum(x.filled_qty * (x.avg_fill_price or 0) for x in statuses) / filled) if filled else None
+    if filled >= total_qty - 1e-9:
+        status = "filled"
+    elif filled:
+        status = "partially_filled"
+    elif statuses and all(x.status in ("rejected", "canceled") for x in statuses):
+        status = statuses[0].status
+    else:
+        status = "submitted"
+    return OrderStatus(base_cid, ",".join(x.broker_order_id or "" for x in statuses), status, filled, px,
+                       sum(x.fees for x in statuses))
+
+
+def _submit_brackets(broker, p: TradeProposal, entry_order: Order, slices: list[float]) -> OrderStatus:
+    """One broker-side bracket per take-profit slice, so the approved stop and every approved target are real orders."""
     statuses = []
-    for k, (q, tp) in enumerate(zip(qtys, p.take_profits), start=1):
+    for k, (q, tp) in enumerate(zip(slices, p.take_profits), start=1):
         if q <= 0:
             continue
         statuses.append(broker.submit(OrderRequest(f"{entry_order.client_order_id}-{k}", p.symbol, p.side, q, p.order_type,
                                                    limit_price=entry_order.limit_price, stop_loss=p.stop_loss, take_profit=tp)))
-    filled = sum(s.filled_qty for s in statuses)
-    px = (sum(s.filled_qty * (s.avg_fill_price or 0) for s in statuses) / filled) if filled else None
-    status = "filled" if filled >= p.quantity - 1e-9 else ("partially_filled" if filled else "submitted")
-    return OrderStatus(entry_order.client_order_id, ",".join(s.broker_order_id or "" for s in statuses), status, filled, px)
+    return _aggregate(entry_order.client_order_id, p.quantity, statuses)
+
+
+def fetch_entry_status(broker, order: Order) -> OrderStatus | None:
+    """Current broker state of an entry order (aggregating bracket children). None = broker has no record."""
+    if order.child_client_ids:
+        found = [st for st in (broker.get_order(c) for c in order.child_client_ids) if st is not None]
+        return _aggregate(order.client_order_id, order.quantity, found) if found else None
+    return broker.get_order(order.client_order_id)
 
 
 def apply_fill(db: Session, order: Order, st: OrderStatus) -> None:
@@ -196,7 +228,9 @@ def apply_fill(db: Session, order: Order, st: OrderStatus) -> None:
                            avg_entry=fill_px, stop_loss=p.stop_loss if p else None,
                            take_profits=list(p.take_profits) if p else [], tp_allocation=list(p.tp_allocation) if p else [],
                            tp_filled=[False] * (len(p.take_profits) if p else 0),
-                           strategy=",".join(p.analysis.get("strategies", [])) if p else None)
+                           strategy=",".join(p.analysis.get("strategies", [])) if p else None,
+                           broker=order.broker, managed_by="broker" if order.child_client_ids else "engine",
+                           leg_client_ids=list(order.child_client_ids or []), booked_legs=[])
             db.add(pos)
             db.flush()
             order.position_id = pos.id
@@ -205,10 +239,10 @@ def apply_fill(db: Session, order: Order, st: OrderStatus) -> None:
         pos.avg_entry = fill_px
         if pos.stop_loss:
             pos.risk_amount = abs(pos.avg_entry - pos.stop_loss) * pos.initial_quantity
-        if order.mode == "paper":
+        pos.fees += new_fees
+        if order.broker == "paper":  # built-in simulator keeps its own cash ledger
             acct = db.get(PaperAccount, order.user_id)
             acct.cash += (-1 if order.side == "buy" else 1) * new_notional - new_fees
-            pos.fees += new_fees
     if p is not None and order.role == "entry":
         p.status = {"filled": "filled", "partially_filled": "partially_filled", "submitted": "submitted",
                     "canceled": "canceled", "rejected": "failed"}.get(st.status, p.status)
@@ -244,22 +278,25 @@ def _reprice(db: Session, p: TradeProposal, quote, acct, cfg, inst, reason: str)
     return supersede(db, p, plan, actor="execution", reason=f"Material change before execution: {reason}")
 
 
-# ------------------------------------------------------------------ position management (paper)
+# ------------------------------------------------------------------ position management
 
 
-def close_position(db: Session, pos: Position, qty: float, price: float, kind: str) -> float:
+def close_position(db: Session, pos: Position, qty: float, price: float, kind: str, *, fees: float | None = None,
+                   client_order_id: str | None = None, broker_order_id: str | None = None) -> float:
+    """Book an exit fill. Cash is only moved for the built-in simulator; real brokers keep their own ledger."""
     inst = CATALOG[pos.symbol]
     qty = min(qty, pos.quantity)
     d = 1 if pos.side == "long" else -1
-    fees = qty * price * inst.fee_bps / 10_000
+    fees = qty * price * inst.fee_bps / 10_000 if fees is None else fees
     pnl = (price - pos.avg_entry) * d * qty - fees
     order = Order(user_id=pos.user_id, position_id=pos.id, proposal_id=pos.proposal_id,
-                  client_order_id=f"goat-{pos.id[:20]}-{kind}-{int(datetime.now().timestamp() * 1000) % 10**9}",
-                  broker="paper" if pos.mode == "paper" else "live", mode=pos.mode, role=kind if kind in ("stop", "tp1", "tp2", "tp3") else "close",
+                  client_order_id=client_order_id or f"goat-{pos.id[:20]}-{kind}-{int(datetime.now().timestamp() * 1000) % 10**9}",
+                  broker=pos.broker, broker_order_id=broker_order_id, mode=pos.mode,
+                  role=kind if kind in ("stop", "tp1", "tp2", "tp3") else "close",
                   symbol=pos.symbol, side="sell" if d > 0 else "buy", order_type="market", quantity=qty, filled_qty=qty,
                   avg_fill_price=price, fees=fees, status="filled")
     db.add(order)
-    if pos.mode == "paper":
+    if pos.broker == "paper":
         acct = db.get(PaperAccount, pos.user_id)
         acct.cash += d * qty * price - fees
     pos.quantity -= qty
@@ -270,19 +307,60 @@ def close_position(db: Session, pos: Position, qty: float, price: float, kind: s
         pos.quantity, pos.status, pos.closed_at, pos.exit_reason = 0.0, "closed", datetime.now(timezone.utc), kind
     db.commit()
     audit.record(db, "position.exit", actor="execution", user_id=pos.user_id, entity=pos.id,
-                 payload={"kind": kind, "qty": qty, "price": price, "pnl": pnl})
+                 payload={"kind": kind, "qty": qty, "price": price, "pnl": pnl, "broker": pos.broker})
     return pnl
 
 
-def manage_paper_positions(db: Session) -> None:
-    """Execute ONLY the protective stop / take-profit legs that were part of the approved terms."""
+def _exit_note(db: Session, pos: Position, kind: str, qty: float, price: float, pnl: float) -> None:
+    tag = "[PAPER] " if pos.mode == "paper" else ""
+    if kind == "stop":
+        notify(db, pos.user_id, "order_executed", f"{tag}Stop-loss hit: {pos.symbol}", f"Closed {qty:g} at {price:.5g}. P&L {pnl:+.2f}",
+               link_path="/?tab=history")
+    else:
+        notify(db, pos.user_id, "profit_target", f"{tag}Take-profit {kind[-1]} hit: {pos.symbol}",
+               f"Closed {qty:g} at {price:.5g}. P&L {pnl:+.2f}", link_path="/?tab=positions")
+
+
+def _broker_exit(db: Session, pos: Position, qty: float, kind: str) -> None:
+    """Send (or look up) the closing order for an engine-managed position held at a real broker.
+
+    The client order id is deterministic per position+leg, so repeating this on every tick can never
+    create a second closing order: the broker returns the existing one.
+    """
+    broker = broker_for(db, pos.user_id, pos.mode)
+    cid = f"goat-x-{pos.id[:20]}-{kind}"
+    side = "sell" if pos.side == "long" else "buy"
+    st = broker.submit(OrderRequest(cid, pos.symbol, side, qty, "market"))
+    pending = [x for x in (pos.booked_legs or []) if x != f"pending:{kind}"]
+    if st.status == "filled" and st.filled_qty > 0:
+        pos.booked_legs = pending
+        pnl = close_position(db, pos, st.filled_qty, st.avg_fill_price or 0.0, kind, fees=st.fees,
+                             client_order_id=f"{cid}-book", broker_order_id=st.broker_order_id)
+        _exit_note(db, pos, kind, st.filled_qty, st.avg_fill_price or 0.0, pnl)
+    elif st.status in ("rejected", "canceled"):
+        pos.booked_legs = pending
+        db.commit()
+        _halt(db, pos.user_id, f"Order {cid} (protective {kind} for {pos.symbol}) was {st.status} by the broker. "
+                               "Trading halted - check the position at your broker.")
+    else:
+        pos.booked_legs = pending + [f"pending:{kind}"]
+        db.commit()
+
+
+def manage_positions(db: Session) -> None:
+    """Execute ONLY the protective stop / take-profit legs that were part of the approved terms.
+
+    * Built-in simulator: fills locally.
+    * Real broker, engine-managed (e.g. crypto, where brokers lack bracket orders): sends closing orders.
+    * Real broker, broker-managed brackets: nothing to do here - see sync_broker_positions.
+    """
     broker = get_paper_broker()
-    for st in broker.process():  # partial remainders / resting limits
+    for st in broker.process():  # partial remainders / resting limits on the simulator
         o = db.execute(select(Order).where(Order.client_order_id == st.client_order_id)).scalar_one_or_none()
         if o:
             apply_fill(db, o, st)
     provider = get_provider()
-    rows = db.execute(select(Position).where(Position.mode == "paper", Position.status == "open")).scalars().all()
+    rows = db.execute(select(Position).where(Position.status == "open", Position.managed_by == "engine")).scalars().all()
     for pos in rows:
         try:
             q = provider.get_quote(pos.symbol)
@@ -290,29 +368,101 @@ def manage_paper_positions(db: Session) -> None:
             continue
         if q.age() > settings.max_quote_staleness_s:
             continue
-        d = 1 if pos.side == "long" else -1
-        exit_px = q.bid if d > 0 else q.ask
-        slip = exit_px * 2 / 10_000 * d
-        if pos.stop_loss is not None and (exit_px - pos.stop_loss) * d <= 0:
-            pnl = close_position(db, pos, pos.quantity, exit_px - slip, "stop")
-            notify(db, pos.user_id, "order_executed", f"[PAPER] Stop-loss hit: {pos.symbol}", f"Closed at {exit_px:.5g}. P&L {pnl:+.2f}",
-                   link_path="/?tab=history")
-            continue
-        filled = list(pos.tp_filled or [])
-        for k, tp in enumerate(pos.take_profits or []):
-            if k < len(filled) and not filled[k] and (exit_px - tp) * d >= 0 and pos.status == "open":
-                last = all(filled[:k]) and k == len(pos.take_profits) - 1
-                qty = pos.quantity if last else pos.initial_quantity * pos.tp_allocation[k]
-                pnl = close_position(db, pos, qty, tp, f"tp{k + 1}")
-                filled[k] = True
-                pos.tp_filled = list(filled)
-                db.commit()
-                notify(db, pos.user_id, "profit_target", f"[PAPER] Take-profit {k + 1} hit: {pos.symbol}",
-                       f"Closed {qty:g} at {tp:.5g}. P&L {pnl:+.2f}", link_path="/?tab=positions")
+        internal = pos.broker == "paper"
+        if not internal and q.simulated:
+            continue  # never act on a real account from synthetic prices
+        try:
+            if not internal and any(str(x).startswith("pending:") for x in (pos.booked_legs or [])):
+                for tag in [x for x in pos.booked_legs if str(x).startswith("pending:")]:
+                    kind = tag.split(":", 1)[1]
+                    _broker_exit(db, pos, pos.quantity if kind == "stop" else
+                                 min(pos.quantity, pos.initial_quantity * pos.tp_allocation[int(kind[-1]) - 1]), kind)
+                continue
+            d = 1 if pos.side == "long" else -1
+            exit_px = q.bid if d > 0 else q.ask
+            if pos.stop_loss is not None and (exit_px - pos.stop_loss) * d <= 0:
+                if internal:
+                    px = exit_px - exit_px * 2 / 10_000 * d
+                    pnl = close_position(db, pos, pos.quantity, px, "stop")
+                    _exit_note(db, pos, "stop", pos.initial_quantity, px, pnl)
+                else:
+                    _broker_exit(db, pos, pos.quantity, "stop")
+                continue
+            filled = list(pos.tp_filled or [])
+            for k, tp in enumerate(pos.take_profits or []):
+                if k < len(filled) and not filled[k] and (exit_px - tp) * d >= 0 and pos.status == "open":
+                    last = all(filled[:k]) and k == len(pos.take_profits) - 1
+                    qty = pos.quantity if last else min(pos.quantity, pos.initial_quantity * pos.tp_allocation[k])
+                    filled[k] = True
+                    pos.tp_filled = list(filled)
+                    db.commit()
+                    if qty <= 1e-12:
+                        continue
+                    if internal:
+                        pnl = close_position(db, pos, qty, tp, f"tp{k + 1}")
+                        _exit_note(db, pos, f"tp{k + 1}", qty, tp, pnl)
+                    else:
+                        _broker_exit(db, pos, qty, f"tp{k + 1}")
+                        break  # one broker order per tick
+        except (BrokerError, BrokerUnavailable) as e:
+            log.warning("exit for %s failed: %s", pos.symbol, e)
         events.publish(pos.user_id, "positions", {})
 
 
+manage_paper_positions = manage_positions  # backwards-compatible name
+
+
+def sync_broker_positions(db: Session) -> int:
+    """Book stop / take-profit fills of broker-side bracket orders into our positions and P&L ledger."""
+    booked = 0
+    rows = db.execute(select(Position).where(Position.status == "open", Position.managed_by == "broker")).scalars().all()
+    for pos in rows:
+        try:
+            broker = broker_for(db, pos.user_id, pos.mode)
+        except BrokerError:
+            continue
+        getter = getattr(broker, "get_order_nested", None)
+        if getter is None:
+            continue
+        done = {str(x).split("=")[0]: float(str(x).split("=")[1]) for x in (pos.booked_legs or []) if "=" in str(x)}
+        for k, cid in enumerate(pos.leg_client_ids or [], start=1):
+            try:
+                parent = getter(cid)
+            except (BrokerError, BrokerUnavailable) as e:
+                log.warning("sync %s: %s", cid, e)
+                continue
+            if not parent:
+                continue
+            for leg in parent.get("legs") or []:
+                fq = float(leg.get("filled_qty") or 0)
+                new = fq - done.get(leg["id"], 0.0)
+                if new <= 1e-12 or not leg.get("filled_avg_price"):
+                    continue
+                kind = "stop" if leg.get("type") in ("stop", "stop_limit", "trailing_stop") else f"tp{int(cid.rsplit('-', 1)[1])}"
+                price = float(leg["filled_avg_price"])
+                done[leg["id"]] = fq
+                pos.booked_legs = [f"{i}={q}" for i, q in done.items()]
+                if kind.startswith("tp"):
+                    idx = int(kind[2:]) - 1
+                    f = list(pos.tp_filled or [])
+                    if idx < len(f):
+                        f[idx] = True
+                        pos.tp_filled = f
+                pnl = close_position(db, pos, new, price, kind, fees=0.0, client_order_id=f"goat-sync-{leg['id'][:36]}-{fq:g}",
+                                     broker_order_id=leg["id"])
+                _exit_note(db, pos, kind, new, price, pnl)
+                booked += 1
+        events.publish(pos.user_id, "positions", {})
+    return booked
+
+
 # ------------------------------------------------------------------ kill switch & reconciliation
+
+
+def _cancel_entry(db: Session, o: Order) -> None:
+    broker = broker_for(db, o.user_id, o.mode)
+    for c in (o.child_client_ids or [o.client_order_id]):
+        broker.cancel(c)
 
 
 def kill_switch(db: Session, user: User, *, flatten: bool, reason: str) -> dict:
@@ -320,14 +470,15 @@ def kill_switch(db: Session, user: User, *, flatten: bool, reason: str) -> dict:
     s = get_settings(db, user.id)
     s.kill_switch, s.kill_switch_reason = True, reason
     db.commit()
-    canceled, closed = 0, 0
+    canceled, closed, failed = 0, 0, []
     for p in db.execute(select(TradeProposal).where(TradeProposal.user_id == user.id,
                                                     TradeProposal.status.in_(("pending_approval", "approved")))).scalars():
         p.status, p.status_reason = "canceled", "Kill switch"
         canceled += 1
-    for o in db.execute(select(Order).where(Order.user_id == user.id, Order.status.in_(("submitted", "partially_filled", "new")))).scalars():
+    for o in db.execute(select(Order).where(Order.user_id == user.id, Order.role == "entry",
+                                            Order.status.in_(("submitted", "partially_filled", "new")))).scalars():
         try:
-            broker_for(db, user.id, o.mode).cancel(o.client_order_id)
+            _cancel_entry(db, o)
             o.status = "canceled"
         except (BrokerError, BrokerUnavailable) as e:
             o.error = f"cancel failed: {e}"
@@ -335,32 +486,46 @@ def kill_switch(db: Session, user: User, *, flatten: bool, reason: str) -> dict:
     if flatten:
         for pos in db.execute(select(Position).where(Position.user_id == user.id, Position.status == "open")).scalars().all():
             try:
-                q = get_provider().get_quote(pos.symbol)
-                px = q.bid if pos.side == "long" else q.ask
-                if pos.mode == "paper":
-                    close_position(db, pos, pos.quantity, px, "kill")
+                if pos.broker == "paper":
+                    q = get_provider().get_quote(pos.symbol)
+                    close_position(db, pos, pos.quantity, q.bid if pos.side == "long" else q.ask, "kill")
                 else:
-                    b = broker_for(db, user.id, "live")
-                    b.submit(OrderRequest(f"goat-kill-{pos.id[:20]}", pos.symbol, "sell" if pos.side == "long" else "buy",
-                                          pos.quantity, "market"))
-                    close_position(db, pos, pos.quantity, px, "kill")
+                    broker = broker_for(db, user.id, pos.mode)
+                    for cid in pos.leg_client_ids or []:  # remove resting bracket legs first
+                        nested = getattr(broker, "get_order_nested", lambda c: None)(cid) or {}
+                        for leg in nested.get("legs") or []:
+                            if leg.get("status") not in ("filled", "canceled", "expired", "rejected"):
+                                broker.cancel_by_id(leg["id"]) if hasattr(broker, "cancel_by_id") else None
+                    st = broker.submit(OrderRequest(f"goat-kill-{pos.id[:20]}", pos.symbol,
+                                                    "sell" if pos.side == "long" else "buy", pos.quantity, "market"))
+                    if st.status == "filled":
+                        close_position(db, pos, st.filled_qty, st.avg_fill_price or 0.0, "kill", fees=st.fees,
+                                       client_order_id=f"goat-kill-{pos.id[:20]}-book")
+                    else:
+                        failed.append(f"{pos.symbol}: close order {st.status} - check your broker")
+                        continue
                 closed += 1
             except Exception as e:  # report, never hide
                 log.error("flatten failed for %s: %s", pos.symbol, e)
+                failed.append(f"{pos.symbol}: {e}")
     audit.record(db, "kill_switch.activated", actor="user", user_id=user.id,
-                 payload={"flatten": flatten, "reason": reason, "canceled": canceled, "closed": closed})
+                 payload={"flatten": flatten, "reason": reason, "canceled": canceled, "closed": closed, "failed": failed})
     notify(db, user.id, "risk_violation", "EMERGENCY STOP ACTIVATED",
-           f"All new trading halted. Pending proposals canceled: {canceled}. Positions closed: {closed}.")
-    return {"canceled_proposals": canceled, "closed_positions": closed}
+           f"All new trading halted. Pending proposals canceled: {canceled}. Positions closed: {closed}."
+           + (f" NOT closed: {'; '.join(failed)}" if failed else ""))
+    return {"canceled_proposals": canceled, "closed_positions": closed, "failed": failed}
 
 
 def reconcile(db: Session) -> dict:
-    """Resolve UNKNOWN orders by asking the broker; clear the halt only when nothing is unresolved."""
+    """Resolve UNKNOWN / working entry orders by asking the broker, then sync broker-side exits.
+
+    Clears an execution halt only when no unknown orders remain.
+    """
     resolved, still = 0, 0
     for o in db.execute(select(Order).where(Order.status.in_(("unknown", "submitted", "partially_filled")), Order.role == "entry")).scalars().all():
         try:
             broker = broker_for(db, o.user_id, o.mode)
-            st = broker.get_order(o.client_order_id)
+            st = fetch_entry_status(broker, o)
         except (BrokerError, BrokerUnavailable) as e:
             still += 1
             o.error = f"reconcile: {e}"
@@ -378,12 +543,12 @@ def reconcile(db: Session) -> dict:
         apply_fill(db, o, st)
         resolved += was_unknown
     db.commit()
-    # Clear halts that were caused by unknown orders once none remain.
+    synced = sync_broker_positions(db)
     from ..models import UserSettings
     for s in db.execute(select(UserSettings).where(UserSettings.trading_halted.is_(True))).scalars():
         unknown = db.execute(select(Order).where(Order.user_id == s.user_id, Order.status == "unknown")).first()
-        if not unknown and (s.halt_reason or "").startswith("Order "):
+        if not unknown and (s.halt_reason or "").startswith("Order ") and "after broker error" in (s.halt_reason or ""):
             s.trading_halted, s.halt_reason = False, None
             audit.record(db, "trading.resumed", actor="execution", user_id=s.user_id, payload={"reason": "reconciled"}, commit=False)
     db.commit()
-    return {"resolved": resolved, "unresolved": still}
+    return {"resolved": resolved, "unresolved": still, "exits_synced": synced}

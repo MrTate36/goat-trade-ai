@@ -11,7 +11,8 @@ from ..brokers.base import BrokerError, BrokerUnavailable
 from ..brokers.live import BROKERS, build_live_broker
 from ..db import get_db
 from ..marketdata.base import CATALOG, TIMEFRAMES
-from ..models import BrokerCredential, Notification, NotificationChannel, User
+from ..marketdata.real import get_provider, refresh_provider
+from ..models import BrokerCredential, Notification, NotificationChannel, TradeProposal, User
 from ..notifications.dispatcher import CHANNEL_FIELDS, deliver_external
 from ..risk.engine import HARD_LIMITS, RiskConfig, validate_config_change
 from ..security.core import decrypt, encrypt, verify_totp
@@ -57,7 +58,23 @@ def get_user_settings(user: User = Depends(current_user), db: Session = Depends(
     return {"mode": s.mode, "approved_markets": s.approved_markets, "all_markets": ALL_MARKETS, "watchlist": s.watchlist,
             "timeframes": s.timeframes, "all_timeframes": list(TIMEFRAMES), "kill_switch": s.kill_switch,
             "trading_halted": s.trading_halted, "halt_reason": s.halt_reason,
-            "require_totp_for_paper_approval": s.require_totp_for_paper_approval, "live_enabled": bool(s.live_enabled_at)}
+            "require_totp_for_paper_approval": s.require_totp_for_paper_approval, "live_enabled": bool(s.live_enabled_at),
+            "data_source": s.data_source, "paper_broker": s.paper_broker, "alpaca_connected": _has_alpaca(db, user.id, None),
+            "alpaca_paper_connected": _has_alpaca(db, user.id, "paper"), "active_feed": get_provider().name,
+            "active_feed_simulated": getattr(get_provider(), "simulated", False)}
+
+
+def _has_alpaca(db: Session, user_id: str, env: str | None) -> bool:
+    q = select(BrokerCredential).where(BrokerCredential.user_id == user_id, BrokerCredential.broker == "alpaca")
+    if env:
+        q = q.where(BrokerCredential.environment == env)
+    return db.execute(q).first() is not None
+
+
+def _cancel_pending(db: Session, user_id: str, why: str) -> None:
+    for p in db.execute(select(TradeProposal).where(TradeProposal.user_id == user_id,
+                                                    TradeProposal.status == "pending_approval")).scalars():
+        p.status, p.status_reason = "canceled", why
 
 
 class SettingsUpdate(BaseModel):
@@ -65,6 +82,8 @@ class SettingsUpdate(BaseModel):
     watchlist: list[str] | None = Field(None, max_length=60)
     timeframes: list[str] | None = None
     require_totp_for_paper_approval: bool | None = None
+    data_source: str | None = Field(None, pattern="^(simulated|alpaca)$")
+    paper_broker: str | None = Field(None, pattern="^(internal|alpaca)$")
 
 
 @router.put("/settings")
@@ -85,7 +104,25 @@ def put_user_settings(body: SettingsUpdate, user: User = Depends(current_user), 
         s.timeframes = body.timeframes
     if body.require_totp_for_paper_approval is not None:
         s.require_totp_for_paper_approval = body.require_totp_for_paper_approval
+    venue_changed = False
+    if body.data_source is not None and body.data_source != s.data_source:
+        if body.data_source == "alpaca" and not _has_alpaca(db, user.id, None):
+            raise HTTPException(400, "Connect your Alpaca keys first")
+        if body.data_source == "simulated" and (s.paper_broker == "alpaca" or s.mode == "live"):
+            raise HTTPException(400, "Real-broker trading needs real data - switch paper execution to the built-in simulator first")
+        s.data_source, venue_changed = body.data_source, True
+    if body.paper_broker is not None and body.paper_broker != s.paper_broker:
+        if body.paper_broker == "alpaca":
+            if not _has_alpaca(db, user.id, "paper"):
+                raise HTTPException(400, "Connect Alpaca PAPER keys first")
+            if (body.data_source or s.data_source) != "alpaca":
+                raise HTTPException(400, "Alpaca paper orders fill at real prices - set the data source to Alpaca first")
+        s.paper_broker, venue_changed = body.paper_broker, True
+    if venue_changed:  # proposals were priced/sized for the previous venue
+        _cancel_pending(db, user.id, "Data source or execution venue changed")
     db.commit()
+    if body.data_source is not None:
+        refresh_provider(db)
     audit.record(db, "settings.changed", actor="user", user_id=user.id, payload=body.model_dump(exclude_none=True))
     return get_user_settings(user, db)
 
@@ -130,6 +167,34 @@ def connect_broker(body: BrokerIn, user: User = Depends(current_user), db: Sessi
     return {"id": c.id, "broker": c.broker, "environment": c.environment, "key_hint": f"…{c.key_hint}"}
 
 
+@router.post("/brokers/{cid}/test")
+def test_broker(cid: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Read-only check: fetch the account and one quote. Never places an order."""
+    c = db.get(BrokerCredential, cid)
+    if not c or c.user_id != user.id:
+        raise HTTPException(404, "Not found")
+    if not BROKERS[c.broker]["implemented"]:
+        raise HTTPException(400, f"{c.broker} adapter is not implemented yet")
+    out: dict = {"broker": c.broker, "environment": c.environment}
+    try:
+        a = build_live_broker(c.broker, decrypt(c.key_id_enc), decrypt(c.secret_enc), c.environment).account()
+        out["account"] = {"equity": a.equity, "cash": a.cash, "buying_power": a.buying_power, "currency": a.currency}
+    except (BrokerError, BrokerUnavailable) as e:
+        raise HTTPException(502, f"Account check failed: {e}")
+    if c.broker == "alpaca":
+        from ..marketdata.base import DataUnavailable
+        from ..marketdata.real import ALPACA_DATA_TRANSPORT, AlpacaData
+
+        d = AlpacaData(decrypt(c.key_id_enc), decrypt(c.secret_enc), transport=ALPACA_DATA_TRANSPORT)
+        for sym in ("SPY", "BTC/USD"):
+            try:
+                out.setdefault("quotes", {})[sym] = d.get_quote(sym).to_dict()
+            except DataUnavailable as e:
+                out.setdefault("quotes", {})[sym] = {"error": str(e)}
+    audit.record(db, "broker.tested", actor="user", user_id=user.id, payload={"broker": c.broker, "env": c.environment})
+    return out
+
+
 @router.delete("/brokers/{cid}")
 def delete_broker(cid: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     c = db.get(BrokerCredential, cid)
@@ -140,6 +205,14 @@ def delete_broker(cid: str, user: User = Depends(current_user), db: Session = De
     if c.environment == "live" and s.mode == "live":
         s.mode = "paper"
     db.commit()
+    if c.broker == "alpaca":
+        if not _has_alpaca(db, user.id, "paper"):
+            s.paper_broker = "internal"
+        if not _has_alpaca(db, user.id, None):
+            s.data_source = "simulated"
+        _cancel_pending(db, user.id, "Broker connection removed")
+        db.commit()
+        refresh_provider(db)
     audit.record(db, "broker.removed", actor="user", user_id=user.id, payload={"broker": c.broker})
     return {"ok": True}
 

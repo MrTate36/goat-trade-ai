@@ -41,16 +41,33 @@ def ensure_paper_account(db: Session, user_id: str) -> PaperAccount:
     return a
 
 
+def _cred(db: Session, user_id: str, broker: str | None, environment: str) -> BrokerCredential | None:
+    q = select(BrokerCredential).where(BrokerCredential.user_id == user_id, BrokerCredential.environment == environment)
+    if broker:
+        q = q.where(BrokerCredential.broker == broker)
+    return db.execute(q).scalars().first()
+
+
 def live_broker_for(db: Session, user_id: str):
-    cred = db.execute(select(BrokerCredential).where(BrokerCredential.user_id == user_id,
-                                                     BrokerCredential.environment == "live")).scalars().first()
+    cred = _cred(db, user_id, None, "live")
     if not cred:
         return None
     return build_live_broker(cred.broker, decrypt(cred.key_id_enc), decrypt(cred.secret_enc), "live")
 
 
+def paper_venue(db: Session, user_id: str) -> str:
+    """'internal' (built-in simulator) or 'alpaca' (Alpaca paper account, needs stored paper keys)."""
+    s = get_settings(db, user_id)
+    if s.paper_broker == "alpaca" and _cred(db, user_id, "alpaca", "paper"):
+        return "alpaca"
+    return "internal"
+
+
 def broker_for(db: Session, user_id: str, mode: str):
     if mode == "paper":
+        if paper_venue(db, user_id) == "alpaca":
+            c = _cred(db, user_id, "alpaca", "paper")
+            return build_live_broker("alpaca", decrypt(c.key_id_enc), decrypt(c.secret_enc), "paper")
         return get_paper_broker()
     b = live_broker_for(db, user_id)
     if b is None:
@@ -58,14 +75,35 @@ def broker_for(db: Session, user_id: str, mode: str):
     return b
 
 
+def is_internal(broker) -> bool:
+    return getattr(broker, "name", "") == "paper"
+
+
 def broker_markets(db: Session, user_id: str, mode: str) -> set[str]:
     if mode == "paper":
+        if paper_venue(db, user_id) == "alpaca":
+            return set(BROKERS["alpaca"]["markets"])
         return get_paper_broker().supported_markets
-    cred = db.execute(select(BrokerCredential).where(BrokerCredential.user_id == user_id,
-                                                     BrokerCredential.environment == "live")).scalars().first()
+    cred = _cred(db, user_id, None, "live")
     if not cred or not BROKERS.get(cred.broker, {}).get("implemented"):
         return set()
     return set(BROKERS[cred.broker]["markets"])
+
+
+def venue_instrument(db: Session, user_id: str, mode: str, inst):
+    """Instrument adjusted to the venue's quantity rules (e.g. whole shares for Alpaca stock brackets)."""
+    from dataclasses import replace
+
+    from ..brokers.live import lot_step_for
+
+    try:
+        b = broker_for(db, user_id, mode)
+    except BrokerError:
+        return inst
+    step = lot_step_for(b, inst.asset_class, inst.lot_step)
+    if step != inst.lot_step:
+        return replace(inst, lot_step=step, fractional=step < 1)
+    return inst
 
 
 def _period_keys(now: datetime) -> tuple[str, str]:
@@ -108,7 +146,7 @@ def snapshot(db: Session, user_id: str, mode: str | None = None, now: datetime |
     rows = open_positions(db, user_id, mode)
     opens = [OpenPos(p.symbol, p.side, p.quantity, p.avg_entry, _mark(p.symbol, p.avg_entry), p.stop_loss) for p in rows]
     halted, halt_reason = s.trading_halted, s.halt_reason
-    if mode == "paper":
+    if mode == "paper" and paper_venue(db, user_id) == "internal":
         acct = ensure_paper_account(db, user_id)
         long_val = sum(p.quantity * p.mark for p in opens if p.side == "long")
         short_val = sum(p.quantity * p.mark for p in opens if p.side == "short")
@@ -117,14 +155,12 @@ def snapshot(db: Session, user_id: str, mode: str | None = None, now: datetime |
         bp = acct.cash
     else:
         try:
-            b = live_broker_for(db, user_id)
-            if b is None:
-                raise BrokerError("No live broker connected")
+            b = broker_for(db, user_id, mode)
             ba = b.account()
             equity, cash, bp = ba.equity, ba.cash, ba.buying_power
         except (BrokerError, BrokerUnavailable) as e:
             equity = cash = bp = 0.0
-            halted, halt_reason = True, f"Live account unavailable: {e}"
+            halted, halt_reason = True, f"Broker account unavailable: {e}"
     dkey, wkey = _period_keys(now)
     sod = _baseline(db, user_id, mode, dkey, equity)
     sow = _baseline(db, user_id, mode, wkey, equity)

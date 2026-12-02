@@ -2,7 +2,7 @@
 
 A working, mobile-friendly trading platform that scans markets, validates strategies out-of-sample, builds fully-specified trade plans, and **executes only after the account owner explicitly approves each order**. The goal is capital protection, disciplined trading and transparent analysis. It does not promise profits.
 
-> **Status out of the box:** paper trading on **clearly labelled simulated market data**. Every simulated price, chart, backtest and proposal is marked `SIMULATED`. Connect real data and a broker to use it on real markets (see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)).
+> **Status out of the box:** paper trading on **clearly labelled simulated market data**. Every simulated price, chart, backtest and proposal is marked `SIMULATED`. To use real prices, paste free Alpaca paper-trading keys into **Settings**. Approved trades then go to your Alpaca paper account (see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#2-connect-alpaca-for-real-prices-and-paper-orders)).
 
 ---
 
@@ -19,7 +19,7 @@ A working, mobile-friendly trading platform that scans markets, validates strate
 | **Risk engine** | Rule-based, deterministic and separate from the AI. Covers per-trade, daily and weekly loss limits, positions, size, exposure, min R:R, spread, slippage, daily profit target, consecutive-loss cooldown, news blackout and the kill switch. Leverage, margin, shorting, options and futures are off by default. It never uses martingale sizing | `backend/app/risk/engine.py` |
 | **Approval workflow** | APPROVE / REJECT / MODIFY; hash-bound terms, compare-and-set, single-use 30s grant, expiry, re-approval on material change | `backend/app/approvals/service.py` |
 | **Execution engine** | Isolated from AI (enforced by test). Verifies grant server-side, re-validates data freshness + risk, write-ahead order log, idempotent client IDs, reconciliation, trading halt on unknown broker state | `backend/app/execution/engine.py` |
-| **Brokers** | Paper broker (with partial-fill / reject / network-failure injection), Alpaca (stocks/ETFs/crypto, bracket orders), OANDA (FX/metals). Coinbase / Kraken / IBKR are declared but refuse to trade until implemented | `backend/app/brokers/` |
+| **Brokers** | Built-in paper simulator (with partial-fill / reject / network-failure injection), Alpaca paper + live (whole-share bracket orders for stocks, engine-managed exits for crypto, fill sync), OANDA (FX/metals). Coinbase / Kraken / IBKR are declared but refuse to trade until implemented | `backend/app/brokers/` |
 | **Market data** | Simulated provider; Alpaca REST + WebSocket; OANDA REST. Unsupported symbols raise `DataUnavailable` and are never invented | `backend/app/marketdata/` |
 | **News & calendar** | Real sources only (Alpaca news, Finnhub calendar/news) plus events you enter. High-impact events block trading in affected markets. ATR-shock volatility detection | `backend/app/news/service.py` |
 | **AI (Claude)** | Explains proposals, answers questions in the chat and classifies the sentiment of *real* headlines. It has no tools and can't touch orders or risk. Without an API key the app falls back to deterministic text | `backend/app/ai/llm.py` |
@@ -67,7 +67,7 @@ cd goat-trade-ai && docker compose up -d --build
 cd goat-trade-ai/backend && python -m pytest -q
 ```
 
-There are 63 tests. They cover:
+There are 75 tests. They cover:
 
 - **No look-ahead:** for all 16 strategies, a signal is identical with or without future bars.
 - **Backtester:** costs, and the conservative fill when stop and target are hit in the same bar.
@@ -79,6 +79,13 @@ There are 63 tests. They cover:
 - **Controls:** kill switch with flatten, daily loss limit.
 - **Security:** CSRF, unauthenticated access, 2FA for live, audit tamper detection, secrets never returned.
 - **Scanner:** confluence rules and end-to-end scan.
+- **Alpaca** (against an in-memory stand-in for Alpaca's API that enforces its order rules):
+  - stock trades use whole-share brackets, and take-profit and stop fills are booked exactly once
+  - crypto trades get no brackets and exactly one engine exit order
+  - unfilled entries are picked up later
+  - outages block trading before any order is sent
+  - the kill switch cancels bracket legs and flattens
+  - the price ticker never polls Alpaca's REST API
 
 ## How a trade happens
 
@@ -99,7 +106,7 @@ execution engine: verify grant ► mode/live checks ► fresh quote (not stale, 
 
 - The simulated feed is a regime-switching random walk. Strategies that "qualify" on it do so by chance. Multiple-testing bias is real even on real data, so treat qualification as a filter, not proof.
 - Coinbase, Kraken and Interactive Brokers adapters are stubs that refuse to trade. Options chains aren't modelled, so options are never proposed.
-- Live positions are tracked from your broker. On live accounts the protective legs are real broker-side bracket orders: one bracket per take-profit slice.
+- The Alpaca integration is tested against a local stand-in for Alpaca's API, built from Alpaca's API as I know it. Alpaca's documentation site was unreachable from the build environment. Run the in-app **test** button and a few small paper trades before relying on it.
 - Background workers run in-process, so run one backend replica (see DEPLOYMENT for scaling).
 - This is software, not financial advice. Test thoroughly in paper mode before risking money.
 

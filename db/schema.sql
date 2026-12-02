@@ -99,6 +99,8 @@ CREATE TABLE user_settings (
 	watchlist JSON NOT NULL, 
 	timeframes JSON NOT NULL, 
 	require_totp_for_paper_approval BOOLEAN NOT NULL, 
+	data_source VARCHAR(16) NOT NULL, 
+	paper_broker VARCHAR(16) NOT NULL, 
 	risk_config JSON NOT NULL, 
 	risk_config_version INTEGER NOT NULL, 
 	updated_at TIMESTAMP WITH TIME ZONE NOT NULL, 
@@ -163,17 +165,17 @@ CREATE TABLE trade_proposals (
 	FOREIGN KEY(user_id) REFERENCES users (id)
 );
 
-CREATE INDEX ix_trade_proposals_dedupe_key ON trade_proposals (dedupe_key);
+CREATE INDEX ix_trade_proposals_status ON trade_proposals (status);
 
 CREATE INDEX ix_trade_proposals_user_id ON trade_proposals (user_id);
 
 CREATE INDEX ix_trade_proposals_symbol ON trade_proposals (symbol);
 
-CREATE INDEX ix_trade_proposals_status ON trade_proposals (status);
-
 CREATE INDEX ix_prop_user_status ON trade_proposals (user_id, status);
 
 CREATE INDEX ix_trade_proposals_terms_hash ON trade_proposals (terms_hash);
+
+CREATE INDEX ix_trade_proposals_dedupe_key ON trade_proposals (dedupe_key);
 
 CREATE TABLE positions (
 	id VARCHAR(32) NOT NULL, 
@@ -198,6 +200,10 @@ CREATE TABLE positions (
 	closed_at TIMESTAMP WITH TIME ZONE, 
 	exit_reason VARCHAR(32), 
 	strategy VARCHAR(64), 
+	broker VARCHAR(32) NOT NULL, 
+	managed_by VARCHAR(8) NOT NULL, 
+	leg_client_ids JSON NOT NULL, 
+	booked_legs JSON NOT NULL, 
 	PRIMARY KEY (id), 
 	FOREIGN KEY(user_id) REFERENCES users (id)
 );
@@ -247,11 +253,11 @@ CREATE TABLE pnl_events (
 	FOREIGN KEY(user_id) REFERENCES users (id)
 );
 
-CREATE INDEX ix_pnl_events_user_id ON pnl_events (user_id);
-
 CREATE INDEX ix_pnl_events_ts ON pnl_events (ts);
 
 CREATE INDEX ix_pnl_events_position_id ON pnl_events (position_id);
+
+CREATE INDEX ix_pnl_events_user_id ON pnl_events (user_id);
 
 CREATE TABLE equity_marks (
 	id SERIAL NOT NULL, 
@@ -305,6 +311,7 @@ CREATE TABLE orders (
 	fees FLOAT NOT NULL, 
 	status VARCHAR(20) NOT NULL, 
 	error TEXT, 
+	child_client_ids JSON NOT NULL, 
 	created_at TIMESTAMP WITH TIME ZONE NOT NULL, 
 	updated_at TIMESTAMP WITH TIME ZONE NOT NULL, 
 	PRIMARY KEY (id), 

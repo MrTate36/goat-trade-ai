@@ -19,7 +19,7 @@ from ..risk.engine import TradeTerms, account_gates, estimate_costs, evaluate
 from ..security.core import decrypt, verify_totp
 from ..security.deps import current_user
 from ..security.ratelimit import limiter
-from ..services.account import broker_markets, get_risk_config, get_settings, live_broker_for, snapshot
+from ..services.account import broker_markets, get_risk_config, get_settings, live_broker_for, snapshot, venue_instrument
 
 router = APIRouter(prefix="/api", tags=["trading"])
 
@@ -113,7 +113,7 @@ def modify_proposal(pid: str, body: ModifyBody, user: User = Depends(current_use
         raise HTTPException(409, "Only pending, unexpired proposals can be modified")
     s = get_settings(db, user.id)
     cfg = get_risk_config(s)
-    inst = CATALOG[p.symbol]
+    inst = venue_instrument(db, user.id, p.mode, CATALOG[p.symbol])
     order_type = body.order_type or p.order_type
     entry = body.entry_price or p.entry_price
     try:
@@ -127,6 +127,8 @@ def modify_proposal(pid: str, body: ModifyBody, user: User = Depends(current_use
     alloc = list(p.tp_allocation)[:len(tps)]
     alloc = [a / sum(alloc) for a in alloc]
     qty = body.quantity or p.quantity
+    if inst.lot_step >= 1 and abs(qty - round(qty)) > 1e-9:
+        raise HTTPException(422, {"code": "BAD_QUANTITY", "message": "This broker needs a whole-number quantity for this asset"})
     terms = TradeTerms(p.symbol, p.asset_class, p.side, qty, entry, stop, tps, order_type)
     acct = snapshot(db, user.id, p.mode)
     decision = evaluate(terms, acct, cfg, inst, quote, approved_markets=s.approved_markets,
@@ -301,12 +303,12 @@ def approval_drill(body: DrillIn, user: User = Depends(current_user), db: Sessio
 
     s = get_settings(db, user.id)
     prov = get_provider()
-    if s.mode != "paper" or not getattr(prov, "simulated", False):
-        raise HTTPException(403, "Drills are only available in paper mode on simulated data")
+    if s.mode != "paper" or s.paper_broker != "internal" or not getattr(prov, "simulated", False):
+        raise HTTPException(403, "Drills are only available in paper mode on simulated data with the built-in simulator")
     if body.symbol not in CATALOG:
         raise HTTPException(400, "Unknown symbol")
     cfg = get_risk_config(s)
-    inst = CATALOG[body.symbol]
+    inst = venue_instrument(db, user.id, "paper", CATALOG[body.symbol])
     df = closed_bars(prov.get_bars(body.symbol, body.timeframe, 600), body.timeframe)
     quote = prov.get_quote(body.symbol)
     acct = snapshot(db, user.id, "paper")

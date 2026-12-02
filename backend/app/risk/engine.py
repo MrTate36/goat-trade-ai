@@ -210,6 +210,19 @@ def _round_down(q: float, step: float) -> float:
     return math.floor(q / step + 1e-9) * step if step > 0 else q
 
 
+def split_qty(qty: float, allocation: list[float], step: float) -> list[float]:
+    """Split a quantity across take-profit slices in whole lot steps; the last slice takes the remainder.
+
+    With few units some slices can be zero (e.g. 2 shares over 50/30/20 -> [1, 0, 1]).
+    """
+    if qty <= 0:
+        return [0.0] * len(allocation)
+    step = step if step > 0 else 1e-9
+    out = [_round_down(qty * f, step) for f in allocation[:-1]]
+    out.append(max(qty - sum(out), 0.0))
+    return [round(x, 9) for x in out]
+
+
 def size_position(entry: float, stop: float, acct: AccountSnapshot, cfg: RiskConfig, inst: Instrument) -> tuple[float, dict]:
     """Fixed-fractional sizing. Returns (quantity, breakdown)."""
     risk_unit = abs(entry - stop)

@@ -63,6 +63,10 @@ class UserSettings(Base):
     watchlist: Mapped[list] = mapped_column(JSON, default=list)
     timeframes: Mapped[list] = mapped_column(JSON, default=lambda: ["5m", "15m", "1h", "4h", "1d"])
     require_totp_for_paper_approval: Mapped[bool] = mapped_column(Boolean, default=False)
+    # simulated | alpaca  (market data source; alpaca uses the stored Alpaca keys)
+    data_source: Mapped[str] = mapped_column(String(16), default="simulated")
+    # internal (built-in simulator) | alpaca (Alpaca paper-trading account)
+    paper_broker: Mapped[str] = mapped_column(String(16), default="internal")
     risk_config: Mapped[dict] = mapped_column(JSON, default=dict)
     risk_config_version: Mapped[int] = mapped_column(Integer, default=1)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
@@ -167,6 +171,8 @@ class Order(Base):
     status: Mapped[str] = mapped_column(String(20), default="new")
     # new | submitted | partially_filled | filled | canceled | rejected | error | unknown
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Broker-side bracket orders placed for this entry (one per take-profit slice), written BEFORE submission.
+    child_client_ids: Mapped[list] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
@@ -195,6 +201,11 @@ class Position(Base):
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     exit_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     strategy: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    broker: Mapped[str] = mapped_column(String(32), default="paper")
+    # engine = this app watches stop/targets and sends closing orders; broker = broker-side bracket orders
+    managed_by: Mapped[str] = mapped_column(String(8), default="engine")
+    leg_client_ids: Mapped[list] = mapped_column(JSON, default=list)  # broker bracket parents (one per TP slice)
+    booked_legs: Mapped[list] = mapped_column(JSON, default=list)  # broker leg ids already booked as P&L
 
 
 class AuditLog(Base):

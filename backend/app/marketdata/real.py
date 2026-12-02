@@ -30,11 +30,12 @@ class AlpacaData:
     simulated = False
     base = "https://data.alpaca.markets"
 
-    def __init__(self, key_id: str, secret: str, feed: str = "iex") -> None:
+    def __init__(self, key_id: str, secret: str, feed: str = "iex", transport: httpx.BaseTransport | None = None) -> None:
         self._headers = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret}
         self.feed = feed
-        self._client = httpx.Client(timeout=10.0, headers=self._headers)
+        self._client = httpx.Client(timeout=10.0, headers=self._headers, transport=transport)
         self._quotes: dict[str, Quote] = {}  # filled by the websocket stream
+        self._bars: dict[tuple, tuple[int, pd.DataFrame]] = {}  # (symbol, tf, limit) -> (bar bucket, frame)
         self._last_error: str | None = None
         self._last_ok = 0.0
 
@@ -57,6 +58,11 @@ class AlpacaData:
         if not self.covers(symbol):
             raise DataUnavailable(f"{symbol} not covered by Alpaca")
         tf_s = TIMEFRAMES[timeframe]
+        # Re-download only when a new bar has started (keeps us far below the API rate limit).
+        bucket = int(time.time() // tf_s)
+        hit = self._bars.get((symbol, timeframe, limit))
+        if hit and hit[0] == bucket:
+            return hit[1].copy()
         # Look back generously to cover nights/weekends, then keep the most recent `limit`.
         lookback = timedelta(seconds=tf_s * limit * (5 if tf_s < 86400 else 2))
         start = (datetime.now(timezone.utc) - lookback).isoformat()
@@ -73,7 +79,8 @@ class AlpacaData:
         df.index = pd.to_datetime(df["ts"], utc=True)
         df = df[["open", "high", "low", "close", "volume"]].sort_index()
         df.attrs.update(source=self.name, simulated=False)
-        return df
+        self._bars[(symbol, timeframe, limit)] = (bucket, df)
+        return df.copy()
 
     def get_quote(self, symbol: str) -> Quote:
         q = self._quotes.get(symbol)
@@ -95,23 +102,35 @@ class AlpacaData:
 
     # ---------------------------------------------------------- websocket
     async def stream(self, symbols: list[str]) -> None:  # pragma: no cover - network
-        """Real-time quotes over Alpaca's WebSocket; keeps `_quotes` warm."""
+        """Real-time quotes over Alpaca's WebSockets (stocks + crypto); keeps `_quotes` warm."""
+        stocks = [s for s in symbols if CATALOG[s].asset_class in ("stock", "etf")]
+        crypto = [s for s in symbols if CATALOG[s].asset_class == "crypto"]
+        jobs = []
+        if stocks:
+            jobs.append(self._stream_one(f"wss://stream.data.alpaca.markets/v2/{self.feed}", stocks))
+        if crypto:
+            jobs.append(self._stream_one("wss://stream.data.alpaca.markets/v1beta3/crypto/us", crypto))
+        await asyncio.gather(*jobs)
+
+    async def _stream_one(self, url: str, syms: list[str]) -> None:  # pragma: no cover - network
         import websockets
 
-        stocks = [s for s in symbols if CATALOG[s].asset_class in ("stock", "etf")]
-        url = f"wss://stream.data.alpaca.markets/v2/{self.feed}"
         while True:
             try:
                 async with websockets.connect(url) as ws:
                     await ws.send(json.dumps({"action": "auth", "key": self._headers["APCA-API-KEY-ID"],
                                               "secret": self._headers["APCA-API-SECRET-KEY"]}))
-                    await ws.send(json.dumps({"action": "subscribe", "quotes": stocks}))
+                    await ws.send(json.dumps({"action": "subscribe", "quotes": syms}))
                     async for raw in ws:
                         for m in json.loads(raw):
+                            if m.get("T") == "error":
+                                raise RuntimeError(m.get("msg"))
                             if m.get("T") == "q":
                                 bid, ask = float(m["bp"]), float(m["ap"])
                                 self._quotes[m["S"]] = Quote(m["S"], bid, ask, (bid + ask) / 2,
                                                              pd.Timestamp(m["t"]).timestamp(), self.name, False)
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 self._last_error = f"stream: {e}"
                 log.warning("Alpaca stream error %s - reconnecting", e)
@@ -208,6 +227,10 @@ class CompositeProvider:
     def symbols(self) -> list[str]:
         return sorted({s for p in self.providers for s in p.symbols()})
 
+    def cached_quotes(self) -> list[Quote]:
+        """Quotes already held in memory (from streams / recent REST calls). Makes no network calls."""
+        return [q for p in self.providers for q in getattr(p, "_quotes", {}).values() if q.age() < 30]
+
     def health(self) -> ProviderHealth:
         hs = [p.health() for p in self.providers]
         bad = [h for h in hs if not h.ok]
@@ -238,6 +261,53 @@ def build_from_env():
     if not providers:
         raise RuntimeError("MARKET_DATA_PROVIDER=real but no ALPACA_DATA_* or OANDA_* credentials set")
     return CompositeProvider(providers)
+
+
+# Test hook: an httpx transport that stands in for Alpaca's data servers.
+ALPACA_DATA_TRANSPORT: httpx.BaseTransport | None = None
+_stream_future = None
+
+
+def provider_from_db(db):
+    """Pick the feed from the owner's settings: stored Alpaca keys -> real Alpaca data, else simulated.
+
+    MARKET_DATA_PROVIDER=real (env keys) always wins, for server-managed deployments.
+    """
+    from sqlalchemy import select
+
+    from ..config import settings
+    from ..models import BrokerCredential, UserSettings
+    from ..security.core import decrypt
+    from .simulated import SimulatedProvider
+
+    if settings.market_data_provider == "real":
+        return build_from_env()
+    us = db.execute(select(UserSettings).where(UserSettings.data_source == "alpaca")).scalars().first()
+    if us:
+        cred = db.execute(select(BrokerCredential).where(BrokerCredential.user_id == us.user_id,
+                                                         BrokerCredential.broker == "alpaca")
+                          .order_by(BrokerCredential.environment.desc())).scalars().first()  # prefer paper keys
+        if cred:
+            return CompositeProvider([AlpacaData(decrypt(cred.key_id_enc), decrypt(cred.secret_enc),
+                                                 os.getenv("ALPACA_DATA_FEED", "iex"), transport=ALPACA_DATA_TRANSPORT)])
+    return SimulatedProvider()
+
+
+def refresh_provider(db) -> None:
+    """Swap the active feed (e.g. after connecting Alpaca) and restart real-time streams."""
+    global _stream_future
+    p = provider_from_db(db)
+    set_provider(p)
+    from ..services import events
+
+    if _stream_future is not None:
+        _stream_future.cancel()
+        _stream_future = None
+    loop = events._loop
+    if loop is not None and isinstance(p, CompositeProvider):
+        for sub in p.providers:
+            if isinstance(sub, AlpacaData) and ALPACA_DATA_TRANSPORT is None:
+                _stream_future = asyncio.run_coroutine_threadsafe(sub.stream(sub.symbols()), loop)
 
 
 def get_provider():

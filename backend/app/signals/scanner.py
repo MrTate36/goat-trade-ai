@@ -32,7 +32,7 @@ from ..news.service import blackout_reasons, upcoming_events, volatility_shock
 from ..notifications.dispatcher import notify, proposal_message
 from ..risk.engine import TradeTerms, account_gates, evaluate
 from ..services import events
-from ..services.account import broker_markets, get_risk_config, get_settings, snapshot
+from ..services.account import broker_markets, get_risk_config, get_settings, snapshot, venue_instrument
 from ..strategies.library import STRATEGIES
 from .plan import build_plan
 
@@ -161,7 +161,7 @@ def scan_user(db: Session, user: User) -> list[dict]:
                     htf = closed_bars(provider.get_bars(symbol, HIGHER_TF[tf], 300), HIGHER_TF[tf])
                 except DataUnavailable:
                     htf = None
-            plan = build_plan(symbol=symbol, inst=inst, timeframe=tf, df=a["df"], htf_df=htf, direction=d,
+            plan = build_plan(symbol=symbol, inst=venue_instrument(db, user.id, s.mode, inst), timeframe=tf, df=a["df"], htf_df=htf, direction=d,
                               contributors=contributors, opposing=opposing, quote=quote, acct=acct, cfg=cfg,
                               vol_shock=volatility_shock(a["df"]), upcoming_events=upcoming)
             blackout = blackout_reasons(db, symbol, cfg.news_blackout_before_min, cfg.news_blackout_after_min)
