@@ -1,0 +1,9 @@
+{
+  "name": "GOAT Trade AI",
+  "short_name": "GOAT Trade",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#030605",
+  "theme_color": "#030605",
+  "icons": []
+}
